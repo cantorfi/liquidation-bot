@@ -23,7 +23,7 @@ const HELP = `CantorFi liquidation bot
 
 Required
   RPC_URL                  JSON-RPC endpoint of the CantorFi network
-  PROTOCOL_ADDRESS         CantorFiProtocol contract (lists every vault)
+  PROTOCOL_ADDRESS         CantorFi contract, one address (lists its own vaults)
   FROM_BLOCK               protocol deployment block (first block scanned for borrowers)
 
 Execution (optional — without these the bot only reads and reports)
@@ -31,6 +31,7 @@ Execution (optional — without these the bot only reads and reports)
   EXECUTE=1                explicit opt-in to send transactions
 
 Optional
+  CLIENT_FACTORY_ADDRESS   factory of the vaults created by applications: they are watched too
   CHAIN_ID                 expected chain id; the bot stops on any other network
   MAX_REPAY                capital cap per liquidation, in vault token units (default: whole balance)
   MIN_PROFIT               minimum profit per liquidation, in vault token units (default 0)
@@ -46,6 +47,11 @@ Every line of output is one JSON event: started, scan, vault, opportunity, skipp
 const PROTOCOL_ABI = [
   'function vaultCount() view returns (uint256)',
   'function getAllVaults(uint256 offset, uint256 limit) view returns (address[])',
+]
+// Vaults created by the applications registered on CantorFi: same positions, same liquidation.
+const CLIENT_FACTORY_ABI = [
+  'function vaultCount() view returns (uint256)',
+  'function getVaultAddress(uint256 vaultId) view returns (address)',
 ]
 const VAULT_ABI = [
   'event Borrowed(address indexed borrower, uint256 amount)',
@@ -97,6 +103,7 @@ function readConfig() {
   const env = process.env
   if (!env.RPC_URL) throw new Error('RPC_URL is required')
   if (!ethers.isAddress(env.PROTOCOL_ADDRESS)) throw new Error('PROTOCOL_ADDRESS must be a contract address')
+  if (env.CLIENT_FACTORY_ADDRESS && !ethers.isAddress(env.CLIENT_FACTORY_ADDRESS)) throw new Error('CLIENT_FACTORY_ADDRESS must be a contract address')
   if (env.EXECUTE === '1' && !env.LIQUIDATOR_PRIVATE_KEY) throw new Error('EXECUTE=1 needs LIQUIDATOR_PRIVATE_KEY')
   for (const name of ['MAX_REPAY', 'MIN_PROFIT']) {
     if (env[name] !== undefined && !/^\d+(\.\d+)?$/.test(env[name])) throw new Error(`${name} must be a positive decimal amount`)
@@ -104,6 +111,7 @@ function readConfig() {
   const config = {
     rpcUrl: env.RPC_URL,
     protocol: ethers.getAddress(env.PROTOCOL_ADDRESS),
+    clientFactory: env.CLIENT_FACTORY_ADDRESS ? ethers.getAddress(env.CLIENT_FACTORY_ADDRESS) : null,
     fromBlock: integer('FROM_BLOCK', 0, 0),
     chainId: env.CHAIN_ID ? BigInt(integer('CHAIN_ID', 0, 1)) : null,
     execute: env.EXECUTE === '1',
@@ -129,6 +137,7 @@ export class LiquidationBot {
     this.provider = new ethers.JsonRpcProvider(config.rpcUrl, undefined, { batchMaxCount: 1, cacheTimeout: -1 })
     this.signer = config.privateKey ? new ethers.Wallet(config.privateKey, this.provider) : null
     this.protocol = new ethers.Contract(config.protocol, PROTOCOL_ABI, this.provider)
+    this.clientFactory = config.clientFactory ? new ethers.Contract(config.clientFactory, CLIENT_FACTORY_ABI, this.provider) : null
     this.tokens = new Map()
     this.state = null
     this.stopped = false
@@ -139,6 +148,7 @@ export class LiquidationBot {
     const { chainId } = await this.provider.getNetwork()
     if (this.config.chainId !== null && chainId !== this.config.chainId) throw new Error(`wrong network: chain ${chainId}, expected ${this.config.chainId}`)
     if (await this.provider.getCode(this.config.protocol) === '0x') throw new Error('PROTOCOL_ADDRESS has no contract on this network')
+    if (this.clientFactory && await this.provider.getCode(this.config.clientFactory) === '0x') throw new Error('CLIENT_FACTORY_ADDRESS has no contract on this network')
     const scope = `${chainId}:${this.config.protocol.toLowerCase()}`
     try {
       const saved = JSON.parse(await readFile(this.config.stateFile, 'utf8'))
@@ -148,7 +158,7 @@ export class LiquidationBot {
     }
     this.state ||= { version: 1, scope, vaults: {} }
     emit('started', {
-      chainId, protocol: this.config.protocol, mode: this.config.execute ? 'execute' : 'read-only',
+      chainId, protocol: this.config.protocol, clientFactory: this.config.clientFactory, mode: this.config.execute ? 'execute' : 'read-only',
       liquidator: this.signer?.address ?? null,
     })
   }
@@ -163,6 +173,10 @@ export class LiquidationBot {
     const count = Number(await this.protocol.vaultCount())
     const addresses = []
     for (let offset = 0; offset < count; offset += 100) addresses.push(...await this.protocol.getAllVaults(offset, 100))
+    const made = this.clientFactory ? Number(await this.clientFactory.vaultCount()) : 0
+    for (let first = 0; first < made; first += 20) {
+      addresses.push(...await Promise.all(Array.from({ length: Math.min(20, made - first) }, (_, index) => this.clientFactory.getVaultAddress(first + index))))
+    }
     return addresses
   }
 
